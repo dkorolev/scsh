@@ -1617,6 +1617,7 @@ mod tests {
   #[cfg(unix)]
   #[test]
   fn emit_off_tty_with_sink_records_lines_without_echo_for_non_tail() {
+    let _env = crate::runtime::test_env_lock();
     struct PinDaemonPort {
       previous: Option<String>,
     }

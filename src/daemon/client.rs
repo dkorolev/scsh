@@ -892,18 +892,25 @@ pub(crate) fn scsh_executable() -> std::io::Result<std::path::PathBuf> {
     return Ok(std::path::PathBuf::from(path));
   }
   let exe = std::env::current_exe()?;
-  let lossy = exe.to_string_lossy();
-  // `cargo test` runs a harness at `target/{debug,release}/deps/scsh-<hash>`; spawn the real binary.
-  if lossy.contains("/deps/scsh-") {
-    let mut candidate = exe.clone();
-    if candidate.pop() && candidate.pop() {
-      candidate.push("scsh");
-      if candidate.is_file() {
-        return Ok(candidate);
-      }
-    }
+  #[cfg(test)]
+  {
+    built_scsh_for_test(&exe)
+      .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "build scsh before running daemon tests"))
   }
+  #[cfg(not(test))]
   Ok(exe)
+}
+
+#[cfg(test)]
+fn built_scsh_for_test(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+  // Cargo can place the unit-test executable under deps/ or under build/scsh/<hash>/out/.
+  // The separately built CLI sits in the profile directory in either layout.
+  exe
+    .ancestors()
+    .skip(1)
+    .take(5)
+    .map(|dir| dir.join(format!("scsh{}", std::env::consts::EXE_SUFFIX)))
+    .find(|candidate| candidate.is_file())
 }
 
 /// Spawn the daemon child process (re-exec `scsh __daemon-serve`).
@@ -928,7 +935,7 @@ pub fn spawn_daemon(mode: super::model::DaemonMode) -> std::io::Result<()> {
   cmd.args(["__daemon-serve", "--mode", mode.as_str(), "--port", &port.to_string()]);
   cmd.stdin(std::process::Stdio::null());
   cmd.stdout(std::process::Stdio::null());
-  cmd.stderr(std::process::Stdio::null());
+  cmd.stderr(if cfg!(test) { std::process::Stdio::inherit() } else { std::process::Stdio::null() });
   {
     use std::os::unix::process::CommandExt;
     // Double-fork so the daemon survives the parent `scsh` process exiting; `setsid` detaches
@@ -969,7 +976,22 @@ mod tests {
   use std::sync::mpsc;
 
   #[test]
+  fn daemon_uses_the_built_cli_from_either_cargo_test_layout() {
+    let root = std::env::temp_dir().join(format!("scsh-test-cli-{}", crate::runtime::random_nonce_6()));
+    let profile = root.join("debug");
+    let binary = profile.join(format!("scsh{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(profile.join("build/scsh/hash/out")).unwrap();
+    std::fs::create_dir(profile.join("deps")).unwrap();
+    std::fs::write(&binary, "").unwrap();
+    for path in ["deps/scsh-hash", "build/scsh/hash/out/scsh-hash"] {
+      assert_eq!(built_scsh_for_test(&profile.join(path)), Some(binary.clone()));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+  }
+
+  #[test]
   fn client_session_url_uses_port() {
+    let _env = crate::runtime::test_env_lock();
     struct PinDaemonPort {
       previous: Option<String>,
     }
