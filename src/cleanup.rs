@@ -69,11 +69,7 @@ impl Attempt {
 
   fn validate(&self) -> Result<(), String> {
     let name = self.run_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let parent = self.run_dir.parent().and_then(|p| p.canonicalize().ok());
-    let system_tmp = Path::new("/tmp").canonicalize().ok();
-    if !runtime::is_scsh_run_dir_name(name)
-      || parent.is_none()
-      || parent != system_tmp
+    if !runtime::valid_run_dir_path(&self.run_dir)
       || self.session.is_empty()
       || !relative_path(&self.session)
       || Path::new(&self.session).components().count() != 1

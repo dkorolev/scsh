@@ -4309,6 +4309,13 @@ fn list_skills(cfg: &config::Config, rt: &Runtime, root: &std::path::Path, verbo
   }
 
   if verbose {
+    let scratch_root = match runtime::run_dir_root() {
+      Ok(root) => root,
+      Err(error) => {
+        fail(&error);
+        return 1;
+      }
+    };
     let skills = &expanded[..];
     let (uid, gid) = runtime::host_ids();
     // Show / fingerprint the same Dockerfile text the runtime will build (Apple: compacted).
@@ -4349,7 +4356,7 @@ fn list_skills(cfg: &config::Config, rt: &Runtime, root: &std::path::Path, verbo
     println!("\n{}", h_head("Per-skill commands"));
     for skill in skills {
       let name = runtime::run_dir_name(now_secs(), &skill.name, &rt.name);
-      let run_dir = format!("/tmp/{name}");
+      let run_dir = scratch_root.join(&name).display().to_string();
       let tag = runtime::image_tag(skill.harness);
       let cmd = runtime::harness_command_with_options(
         skill.harness,
@@ -7990,17 +7997,24 @@ fn plural(n: usize) -> &'static str {
   }
 }
 
-/// Age (seconds) past which a leftover `/tmp/scsh-*-run-*` clone is treated as stale and
+/// Age (seconds) past which a leftover `scsh-*-run-*` clone is treated as stale and
 /// swept at the next run's startup. A full day — comfortably longer than any skill run (skill
 /// timeouts are in minutes) — so a concurrently-running scsh's fresh clone is never removed.
 const STALE_RUN_DIR_SECS: u64 = 24 * 60 * 60;
 
-/// Best-effort sweep of stale per-run clones left under `/tmp` by earlier runs — a failed
+/// Best-effort sweep of stale per-run clones left by earlier runs — a failed
 /// skill's kept clone, or a clone orphaned by a crash before cleanup. Only entries matching
 /// [`runtime::is_scsh_run_dir_name`] AND older than [`STALE_RUN_DIR_SECS`] are removed,
 /// so an in-progress concurrent run is never disturbed. Returns how many were removed.
 fn sweep_stale_run_dirs(now: u64) -> usize {
-  sweep_stale_run_dirs_in(Path::new("/tmp"), now, STALE_RUN_DIR_SECS)
+  let legacy = Path::new(runtime::DEFAULT_RUN_DIR_ROOT);
+  let mut removed = sweep_stale_run_dirs_in(legacy, now, STALE_RUN_DIR_SECS);
+  if let Ok(root) = runtime::run_dir_root() {
+    if legacy.canonicalize().ok().as_ref() != Some(&root) {
+      removed += sweep_stale_run_dirs_in(&root, now, STALE_RUN_DIR_SECS);
+    }
+  }
+  removed
 }
 
 /// The body of [`sweep_stale_run_dirs`], parameterized by the directory to scan and the
@@ -8023,12 +8037,10 @@ fn sweep_stale_run_dirs_in(dir: &Path, now: u64, max_age: u64) -> usize {
     if cleanup::journal_path(&path).exists() {
       continue;
     }
-    if !path.is_dir() {
-      continue;
-    }
-    let stale = std::fs::metadata(&path)
-      .and_then(|m| m.modified())
+    let stale = std::fs::symlink_metadata(&path)
       .ok()
+      .filter(|m| m.is_dir())
+      .and_then(|m| m.modified().ok())
       .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
       .map(|d| now.saturating_sub(d.as_secs()) >= max_age)
       .unwrap_or(false);
@@ -8039,32 +8051,36 @@ fn sweep_stale_run_dirs_in(dir: &Path, now: u64, max_age: u64) -> usize {
   removed
 }
 
-/// Create the per-run scratch dir under `/tmp`. Docker/podman use a UTC-stamped name with
+/// Create the per-run scratch dir under the configured host scratch root. Docker/podman use a UTC-stamped name with
 /// `-2`, `-3`, … suffixes on collision; Apple `container` uses a random nonce and retries
 /// with a fresh nonce when the dir already exists (container IDs must stay ≤ 64 chars).
 fn prepare_run_dir(secs: u64, skill: &str, runtime: &str) -> Result<PathBuf, String> {
+  prepare_run_dir_in(&runtime::run_dir_root()?, secs, skill, runtime)
+}
+
+fn prepare_run_dir_in(root: &Path, secs: u64, skill: &str, runtime: &str) -> Result<PathBuf, String> {
   if runtime == "container" {
     for _ in 1..=100 {
       let base = runtime::run_dir_name(secs, skill, runtime);
-      let dir = PathBuf::from("/tmp").join(&base);
+      let dir = root.join(&base);
       match std::fs::create_dir(&dir) {
         Ok(()) => return Ok(dir),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
         Err(e) => return Err(format!("could not create run dir {}: {e}", dir.display())),
       }
     }
-    return Err("could not create a unique run dir under /tmp".into());
+    return Err(format!("could not create a unique run dir under {}", root.display()));
   }
   let base = runtime::run_dir_name(secs, skill, runtime);
   for n in 1..=100 {
-    let dir = PathBuf::from("/tmp").join(if n == 1 { base.clone() } else { format!("{base}-{n}") });
+    let dir = root.join(if n == 1 { base.clone() } else { format!("{base}-{n}") });
     match std::fs::create_dir(&dir) {
       Ok(()) => return Ok(dir),
       Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
       Err(e) => return Err(format!("could not create run dir {}: {e}", dir.display())),
     }
   }
-  Err("could not create a unique run dir under /tmp".into())
+  Err(format!("could not create a unique run dir under {}", root.display()))
 }
 
 /// Full clone (all history, all branches) of the host repo at `root` into the
@@ -13048,6 +13064,19 @@ mod tests {
     );
     // Nothing to go on → None.
     assert_eq!(runtime::opencode_auth_in(None, None), None);
+  }
+
+  #[test]
+  fn clone_dirs_are_unique_under_the_selected_scratch_root() {
+    let root = std::env::temp_dir().join(format!("scsh-scratch-root-test-{}", runtime::random_nonce_6()));
+    std::fs::create_dir(&root).unwrap();
+    let a = prepare_run_dir_in(&root, 1_700_000_000, "checking", "podman").unwrap();
+    let b = prepare_run_dir_in(&root, 1_700_000_000, "checking", "podman").unwrap();
+    assert_eq!(a.parent(), Some(root.as_path()));
+    assert_eq!(b.parent(), Some(root.as_path()));
+    assert_ne!(a, b);
+    assert!(a.is_dir() && b.is_dir());
+    std::fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

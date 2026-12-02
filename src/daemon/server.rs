@@ -4666,7 +4666,7 @@ mod tests {
   #[test]
   fn prune_tick_endpoint_runs_janitor_pass() {
     let name = format!("scsh-{}-run-add", crate::runtime::random_nonce_6());
-    let dir = std::env::temp_dir().join(&name);
+    let dir = crate::runtime::run_dir_root().unwrap().join(&name);
     let stub = dir.with_extension("sh");
     std::fs::write(&stub, "#!/bin/sh\nprintf '[]\\n'\n").unwrap();
     assert!(std::process::Command::new("chmod").arg("+x").arg(&stub).status().unwrap().success());
@@ -4677,7 +4677,7 @@ mod tests {
     {
       let mut q = prune.lock().unwrap();
       // An explicit empty inspect result proves the container is absent.
-      q.schedule(&dir.to_string_lossy(), &name, &stub.to_string_lossy(), true, 0);
+      assert!(q.schedule(&dir.to_string_lossy(), &name, &stub.to_string_lossy(), true, 0));
     }
     assert!(handle_api_post("/api/v1/prune/tick", "{}", &store, &prune));
     let _ = std::fs::remove_file(stub);

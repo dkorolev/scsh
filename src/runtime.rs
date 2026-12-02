@@ -97,6 +97,39 @@ pub fn max_parallel_runs() -> usize {
     .unwrap_or(DEFAULT_MAX_PARALLEL_RUNS)
 }
 
+pub const DEFAULT_RUN_DIR_ROOT: &str = "/tmp";
+
+/// Host filesystem for per-skill clones. Keep this setting identical for the runner and daemon.
+pub fn run_dir_root() -> Result<PathBuf, String> {
+  let configured = std::env::var_os("SCSH_RUN_DIR_ROOT");
+  resolve_run_dir_root(configured.as_deref().map(Path::new))
+}
+
+fn resolve_run_dir_root(configured: Option<&Path>) -> Result<PathBuf, String> {
+  let path = configured.unwrap_or_else(|| Path::new(DEFAULT_RUN_DIR_ROOT));
+  if !path.is_absolute() {
+    return Err("SCSH_RUN_DIR_ROOT must be an absolute path".into());
+  }
+  let root = path.canonicalize().map_err(|e| format!("cannot open scsh run directory root {}: {e}", path.display()))?;
+  if !root.is_dir() || root.parent().is_none() {
+    return Err(format!("scsh run directory root must be a dedicated directory: {}", root.display()));
+  }
+  Ok(root)
+}
+
+/// Only a direct child of the configured root or legacy system scratch can be finalized.
+pub fn valid_run_dir_path(path: &Path) -> bool {
+  valid_run_dir_path_in(path, run_dir_root().ok().as_deref())
+}
+
+fn valid_run_dir_path_in(path: &Path, root: Option<&Path>) -> bool {
+  let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+  let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok()) else { return false };
+  path.is_absolute()
+    && is_scsh_run_dir_name(name)
+    && (root == Some(parent.as_path()) || resolve_run_dir_root(None).is_ok_and(|legacy| legacy == parent))
+}
+
 /// A counting semaphore (std only) that bounds how many launches run concurrently within one
 /// run. It is the fallback for a run with no daemon to grant machine-wide slots (see
 /// `daemon::acquire_launch_permit`): every wave thread is spawned at once, but only
@@ -2910,6 +2943,21 @@ mod tests {
     assert!(peak.load(Ordering::SeqCst) <= 3, "never more than the cap run at once");
     assert!(peak.load(Ordering::SeqCst) >= 2, "the cap is actually used in parallel");
     assert_eq!(done.load(Ordering::SeqCst), 20, "every waiter eventually acquires a permit");
+  }
+
+  #[test]
+  fn scratch_paths_must_be_direct_children_of_an_allowed_root() {
+    assert!(resolve_run_dir_root(Some(Path::new("relative"))).is_err());
+    assert!(resolve_run_dir_root(Some(Path::new("/"))).is_err());
+    let root = std::env::temp_dir().join(format!("scsh-scratch-test-{}", random_nonce_6()));
+    std::fs::create_dir_all(root.join("nested")).unwrap();
+    let canonical = resolve_run_dir_root(Some(&root)).unwrap();
+    let name = "scsh-abcdef-run-review";
+    assert!(valid_run_dir_path_in(&root.join(name), Some(&canonical)));
+    assert!(!valid_run_dir_path_in(&root.join("nested").join(name), Some(&canonical)));
+    assert!(!valid_run_dir_path_in(&root.join("unrelated"), Some(&canonical)));
+    assert!(valid_run_dir_path_in(&Path::new(DEFAULT_RUN_DIR_ROOT).join(name), Some(&canonical)));
+    std::fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

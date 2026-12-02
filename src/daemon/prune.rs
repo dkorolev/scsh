@@ -1,4 +1,4 @@
-//! Backup janitor for `/tmp/scsh-*-run-*` dirs — the `scsh run` client deletes first;
+//! Backup janitor for scsh run directories — the `scsh run` client deletes first;
 //! the daemon retries later only when the dir still exists and the container is gone.
 //!
 //! Eligibility is immediate. A busy mount or an unverifiable container stays queued and
@@ -50,7 +50,7 @@ impl PruneQueue {
     if run_dir.is_empty() || container_name.is_empty() {
       return false;
     }
-    if !is_scsh_run_dir_path(run_dir) {
+    if !runtime::valid_run_dir_path(Path::new(run_dir)) {
       return false;
     }
     if self.jobs.iter().any(|j| j.run_dir == run_dir) {
@@ -86,7 +86,9 @@ impl PruneQueue {
         remaining.push(job);
         continue;
       }
-      if !Path::new(&job.run_dir).is_dir() {
+      if !runtime::valid_run_dir_path(Path::new(&job.run_dir))
+        || !std::fs::symlink_metadata(&job.run_dir).is_ok_and(|entry| entry.is_dir())
+      {
         continue;
       }
       // A queued job is an attempt the host has already released. If the container is
@@ -109,10 +111,6 @@ impl PruneQueue {
     self.jobs = remaining;
     removed
   }
-}
-
-fn is_scsh_run_dir_path(run_dir: &str) -> bool {
-  Path::new(run_dir).file_name().and_then(|n| n.to_str()).is_some_and(runtime::is_scsh_run_dir_name)
 }
 
 fn container_still_present(job: &PruneJob) -> bool {
@@ -211,6 +209,14 @@ fn job_json(j: &PruneJob) -> String {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn schedule_rejects_a_matching_name_outside_scratch() {
+    let mut queue = PruneQueue::default();
+    let name = "scsh-abcdef-run-review";
+    assert!(!queue.schedule(name, name, "podman", false, 0));
+    assert!(queue.jobs.is_empty());
+  }
 
   #[test]
   fn schedule_dedupes_by_run_dir() {

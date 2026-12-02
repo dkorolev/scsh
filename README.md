@@ -661,6 +661,7 @@ The one place they are all listed. Host-side knobs, all optional:
 | `SCSH_NO_USAGE` | off | `1` skips required native token accounting and its bounded completion wait. |
 | `SCSH_USAGE_ACCOUNTING_TIMEOUT` | `600` | Maximum seconds to wait for native counters after the turn goes quiet; proceeds as soon as accounting completes. |
 | `SCSH_REPAIR_RESULT_JSON` | on | `0` requires strict result JSON. Default (or `1`) repairs undefined escapes before schema validation — the same rescue used for agent-authored writes. |
+| `SCSH_RUN_DIR_ROOT` | `/tmp` | Existing absolute directory for host per-skill clones. On machines where system scratch is RAM-backed, set this to a dedicated disk-backed directory writable by the scsh user. Use the same value for the runner and its session daemon, and restart the daemon after changing it. Keep the directory available until its outstanding cleanup records have finished. |
 | `SCSH_REAP_CONTAINERS` | on | `0` disables the daemon's zombie-container reaper: it destroys `scsh-*-run-*` containers that stay unclaimed by any live job for ~30 consecutive minutes of once-a-minute sweeps — orphans left by a killed `scsh run`. |
 | `SCSH_NO_CACHE` | off | `1` runs every skill fresh instead of replaying a cached result (same as `scsh run --no-cache`); fresh results still refresh the cache. |
 | `SCSH_NO_RETRY` | off | `1` disables the single automatic retry of transient failures. |
