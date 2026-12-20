@@ -2839,11 +2839,26 @@ pub fn git_transport_entry(harness: &str, push_commits: bool, commit_name: &str,
       shell_quote(commit_name),
     ));
   }
-  script.push_str(harness);
   if push_commits {
-    script.push_str("\ngit push \"git://${host}:${SCSH_GIT_PORT}/pull.git\" HEAD");
+    script.push_str(&push_commits_after(harness));
+  } else {
+    script.push_str(harness);
   }
   script
+}
+
+/// Run the harness, then push its commits to `pull.git`. The harness command ends in its own
+/// `exit`, so it runs in a subshell: otherwise the push after it is never reached. The push
+/// happens whatever the harness status, because the host decides from the result whether the
+/// run succeeded. The harness status wins; a failed push is reported only when it was zero.
+fn push_commits_after(harness: &str) -> String {
+  format!(
+    "harness_rc=0\n(\n{harness}\n) || harness_rc=$?\n\
+     push_rc=0\ngit push \"git://${{host}}:${{{port}}}/pull.git\" HEAD || push_rc=$?\n\
+     [ \"$harness_rc\" -ne 0 ] || harness_rc=$push_rc\n\
+     exit \"$harness_rc\"",
+    port = GIT_TRANSPORT_PORT_ENV,
+  )
 }
 
 fn git_ok(dir: &Path, args: &[&str]) -> bool {
@@ -4574,6 +4589,20 @@ TAG
     assert_eq!(origin_main, base_sha, "origin/main must match force-updated local main");
     assert_ne!(origin_main, stale, "must not use stale refs/remotes/origin/main");
     let _ = std::fs::remove_dir_all(&tmp);
+  }
+
+  #[test]
+  fn commits_are_pushed_after_a_harness_that_exits() {
+    // Every real harness command ends in `exit`; run the script with a stand-in `git`.
+    for (harness_rc, push_rc, want) in [(0, 0, 0), (7, 0, 7), (0, 3, 3), (7, 3, 7)] {
+      let script = format!(
+        "set -e\nhost=h\nSCSH_GIT_PORT=1\ngit() {{ echo \"git $*\"; return {push_rc}; }}\n{}",
+        push_commits_after(&format!("echo ran; exit {harness_rc}")),
+      );
+      let out = std::process::Command::new("sh").args(["-c", &script]).output().unwrap();
+      assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\ngit push git://h:1/pull.git HEAD\n");
+      assert_eq!(out.status.code(), Some(want), "harness {harness_rc}, push {push_rc}");
+    }
   }
 
   #[test]
